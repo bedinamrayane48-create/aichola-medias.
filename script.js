@@ -1,12 +1,328 @@
 // ════════════════ DATA ════════════════
 const STORE_KEY = 'aichola_users';
-const ADMIN_CREDS = { email: 'admin@aichola.com', pass: 'Admin@2024' };
+const ADMIN_CREDS = { email: 'admin@aichola.com', pass: 'B.admin@12' };
 // Numéro marchand Aïchola
 const MERCHANT_TEL = '71 12 65 93';
 const MERCHANT_TEL_INT = '+228 71 12 65 93';
+// ⚙️ CONFIGUREZ ICI votre lien de groupe WhatsApp de formation en ligne
+const WHATSAPP_GROUP_LINK = 'https://chat.whatsapp.com/VOTRE_LIEN_ICI'; // ← Remplacez par votre vrai lien
 
-function getUsers() { try { return JSON.parse(localStorage.getItem(STORE_KEY)) || []; } catch { return []; } }
-function saveUsers(u) { localStorage.setItem(STORE_KEY, JSON.stringify(u)); }
+// Cache local synchronisé en temps réel avec Firestore (permet de garder
+// les fonctions getUsers()/getCourseContent() synchrones comme avant)
+let usersCache = [];
+let courseContentCache = [];
+let firestoreReady = false;
+
+const usersDocRef = db.collection('aichola').doc('users');
+const courseDocRef = db.collection('aichola').doc('course_content');
+
+usersDocRef.onSnapshot(function (snap) {
+  usersCache = (snap.exists && snap.data().list) ? snap.data().list : [];
+  firestoreReady = true;
+  // Rafraîchit le tableau admin s'il est affiché
+  try {
+    const searchInput = document.getElementById('admin-search');
+    if (searchInput && typeof renderTable === 'function') renderTable(searchInput.value);
+  } catch (e) {}
+  // Rafraîchit le statut de paiement de l'étudiant connecté
+  try {
+    if (currentUser && currentUser.role !== 'admin' && typeof updatePaymentCardStatus === 'function') {
+      updatePaymentCardStatus();
+    }
+  } catch (e) {}
+}, function (err) {
+  console.error('Erreur Firestore (users):', err);
+  try { showToast('⚠️', 'Connexion impossible', 'Vérifiez votre connexion internet.'); } catch (e) {}
+});
+
+courseDocRef.onSnapshot(function (snap) {
+  courseContentCache = (snap.exists && snap.data().list) ? snap.data().list : [];
+  try { if (typeof renderOnlineModules === 'function') renderOnlineModules(); } catch (e) {}
+  try { if (typeof renderModulesAdmin === 'function') renderModulesAdmin(); } catch (e) {}
+}, function (err) {
+  console.error('Erreur Firestore (course content):', err);
+});
+
+function getUsers() { return usersCache; }
+function saveUsers(u) {
+  usersCache = u; // mise à jour immédiate pour une UI réactive
+  usersDocRef.set({ list: u }).catch(function (err) {
+    console.error('Erreur sauvegarde Firestore:', err);
+    try { showToast('⚠️', 'Erreur de sauvegarde', "Vérifiez votre connexion internet et réessayez."); } catch (e) {}
+  });
+}
+
+// ════════════════ CONTENU DE LA FORMATION (modules : vidéos & fichiers) ════════════════
+function getCourseContent() { return courseContentCache; }
+function saveCourseContent(modules) {
+  courseContentCache = modules;
+  courseDocRef.set({ list: modules }).catch(function (err) {
+    console.error('Erreur sauvegarde Firestore (contenu):', err);
+    return false;
+  });
+  return true;
+}
+// Média (photo/vidéo) sélectionné depuis la galerie, en attente d'enregistrement dans le formulaire module
+let selectedModuleMedia = null;
+
+function escapeHtml(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+function escapeAttr(str) { return escapeHtml(str).replace(/'/g, '&#39;'); }
+
+// Construit l'affichage d'une vidéo à partir d'un lien (YouTube / Vimeo / lien direct)
+function buildVideoEmbedHtml(url) {
+  if (!url) return '';
+  const trimmed = String(url).trim();
+  if (!trimmed) return '';
+  const yt = trimmed.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{6,})/);
+  if (yt) {
+    return `<div style="position:relative;width:100%;padding-top:56.25%;border-radius:12px;overflow:hidden;background:#000;margin-bottom:6px;">
+      <iframe src="https://www.youtube.com/embed/${yt[1]}" style="position:absolute;top:0;left:0;width:100%;height:100%;border:0;" allowfullscreen loading="lazy"></iframe>
+    </div>`;
+  }
+  const vm = trimmed.match(/vimeo\.com\/(?:video\/)?(\d+)/);
+  if (vm) {
+    return `<div style="position:relative;width:100%;padding-top:56.25%;border-radius:12px;overflow:hidden;background:#000;margin-bottom:6px;">
+      <iframe src="https://player.vimeo.com/video/${vm[1]}" style="position:absolute;top:0;left:0;width:100%;height:100%;border:0;" allowfullscreen loading="lazy"></iframe>
+    </div>`;
+  }
+  // Lien direct (mp4, webm...) ou tout autre lien : lecteur vidéo HTML5 avec repli en lien cliquable
+  return `<video controls preload="metadata" style="width:100%;border-radius:12px;background:#000;display:block;margin-bottom:6px;" src="${escapeAttr(trimmed)}">
+    Votre navigateur ne supporte pas la lecture vidéo intégrée. <a href="${escapeAttr(trimmed)}" target="_blank" style="color:var(--gold);">Ouvrir la vidéo</a>
+  </video>`;
+}
+
+// Construit l'affichage d'une photo/vidéo uploadée directement depuis la galerie (pas un lien)
+function buildMediaEmbedHtml(media) {
+  if (!media || !media.dataUrl) return '';
+  if (media.type === 'video') {
+    return `<video controls preload="metadata" style="width:100%;border-radius:12px;background:#000;display:block;margin-bottom:6px;" src="${media.dataUrl}">
+      Votre navigateur ne supporte pas la lecture vidéo intégrée.
+    </video>`;
+  }
+  return `<img src="${media.dataUrl}" alt="${escapeAttr(media.name || 'photo')}" style="width:100%;border-radius:12px;display:block;margin-bottom:6px;">`;
+}
+
+// -- Affichage côté étudiant (page formation en ligne) --
+function renderOnlineModules() {
+  const container = document.getElementById('online-modules-list');
+  if (!container) return;
+  const modules = getCourseContent();
+  if (modules.length === 0) {
+    container.innerHTML = `<div class="modules-empty">Le contenu (vidéos, supports) sera ajouté ici par l'équipe AÏCHOLA MÉDIA très prochainement.</div>`;
+    return;
+  }
+  container.innerHTML = modules.map(mod => `
+    <div class="online-module-card">
+      <div class="online-module-title">📦 ${escapeHtml(mod.title)}</div>
+      ${mod.media ? buildMediaEmbedHtml(mod.media) : ''}
+      ${mod.videoUrl ? buildVideoEmbedHtml(mod.videoUrl) : ''}
+      ${(mod.files && mod.files.length) ? `
+        <div class="online-module-files">
+          ${mod.files.map(f => `<a href="${escapeAttr(f.url)}" target="_blank" rel="noopener" class="online-file-btn">📥 ${escapeHtml(f.name)}</a>`).join('')}
+        </div>` : ''}
+    </div>
+  `).join('');
+}
+
+// -- Gestion côté admin --
+function renderModulesAdmin() {
+  const container = document.getElementById('modules-admin-list');
+  if (!container) return;
+  const modules = getCourseContent();
+  if (modules.length === 0) {
+    container.innerHTML = `<div class="modules-empty">Aucun module pour le moment. Ajoutez-en un ci-dessous (vidéo + fichiers).</div>`;
+    return;
+  }
+  container.innerHTML = modules.map(mod => `
+    <div class="module-admin-card">
+      <div class="module-admin-card-top">
+        <div class="module-admin-title">📦 ${escapeHtml(mod.title)}</div>
+        <div class="module-admin-actions">
+          <button onclick="editModule('${mod.id}')" class="btn-mini btn-mini-gold">✏️ Modifier</button>
+          <button onclick="deleteModule('${mod.id}')" class="btn-mini btn-mini-danger">🗑 Supprimer</button>
+        </div>
+      </div>
+      ${mod.media ? `<div class="module-admin-media">${mod.media.type === 'video' ? '🎬 Vidéo' : '🖼️ Photo'} depuis la galerie : ${escapeHtml(mod.media.name || '')}</div>` : ''}
+      ${mod.videoUrl ? `<div class="module-admin-video">🎬 Vidéo : <a href="${escapeAttr(mod.videoUrl)}" target="_blank">${escapeHtml(mod.videoUrl)}</a></div>` : ''}
+      ${(mod.files && mod.files.length) ? `<div class="module-admin-files">📎 ${mod.files.length} fichier(s) : ${mod.files.map(f => escapeHtml(f.name)).join(', ')}</div>` : ''}
+    </div>
+  `).join('');
+}
+
+// Ouvre le sélecteur de fichiers (galerie photos/vidéos du téléphone ou de l'ordinateur)
+function handleModuleMediaSelect(event) {
+  const input = event.target;
+  const file = input.files && input.files[0];
+  if (!file) return;
+
+  const isVideo = file.type.startsWith('video/');
+  const isImage = file.type.startsWith('image/');
+  if (!isVideo && !isImage) {
+    showToast('⚠️', 'Format non supporté', 'Merci de choisir une photo ou une vidéo.');
+    input.value = '';
+    return;
+  }
+  // Limite raisonnable pour éviter de saturer le stockage du navigateur
+  const maxSizeMB = isVideo ? 30 : 8;
+  if (file.size > maxSizeMB * 1024 * 1024) {
+    showToast('⚠️', 'Fichier trop volumineux', `Choisissez un fichier de moins de ${maxSizeMB} Mo (ou utilisez plutôt le champ "Lien vidéo").`);
+    input.value = '';
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = function (e) {
+    selectedModuleMedia = { type: isVideo ? 'video' : 'image', dataUrl: e.target.result, name: file.name };
+    renderModuleMediaPreview();
+  };
+  reader.onerror = function () {
+    showToast('⚠️', 'Erreur de lecture', "Impossible de charger ce fichier depuis la galerie.");
+  };
+  reader.readAsDataURL(file);
+}
+
+// Affiche l'aperçu de la photo/vidéo choisie dans le formulaire admin
+function renderModuleMediaPreview() {
+  const box = document.getElementById('module-media-preview');
+  if (!box) return;
+  if (!selectedModuleMedia) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  box.style.display = 'block';
+  const tag = selectedModuleMedia.type === 'video'
+    ? `<video src="${selectedModuleMedia.dataUrl}" controls></video>`
+    : `<img src="${selectedModuleMedia.dataUrl}" alt="aperçu">`;
+  box.innerHTML = `
+    <button type="button" class="module-media-remove" onclick="removeModuleMedia()" title="Retirer ce média">✕</button>
+    ${tag}
+    <div class="module-media-preview-name">${selectedModuleMedia.type === 'video' ? '🎬' : '🖼️'} ${escapeHtml(selectedModuleMedia.name)}</div>
+  `;
+}
+
+// Retire le média sélectionné (avant enregistrement)
+function removeModuleMedia() {
+  selectedModuleMedia = null;
+  const input = document.getElementById('module-media-input');
+  if (input) input.value = '';
+  renderModuleMediaPreview();
+}
+
+function addFileRowAdmin(prefill) {
+  const wrap = document.getElementById('module-files-rows');
+  if (!wrap) return;
+  const rowId = 'frow-' + Date.now() + '-' + Math.floor(Math.random() * 10000);
+  const row = document.createElement('div');
+  row.className = 'file-row';
+  row.dataset.rowId = rowId;
+  row.innerHTML = `
+    <input class="form-input" placeholder="Nom du fichier (ex: Support Jour 1.pdf)" data-field="name" value="${prefill ? escapeAttr(prefill.name) : ''}">
+    <input class="form-input" placeholder="Lien Google Drive / Dropbox" data-field="url" value="${prefill ? escapeAttr(prefill.url) : ''}">
+    <button type="button" onclick="removeFileRowAdmin('${rowId}')" class="btn-mini btn-mini-danger" title="Retirer ce fichier">✕</button>
+  `;
+  wrap.appendChild(row);
+}
+
+function removeFileRowAdmin(rowId) {
+  const row = document.querySelector('.file-row[data-row-id="' + rowId + '"]');
+  if (row) row.remove();
+}
+
+function resetModuleForm() {
+  document.getElementById('module-edit-id').value = '';
+  document.getElementById('module-title-input').value = '';
+  document.getElementById('module-video-input').value = '';
+  document.getElementById('module-files-rows').innerHTML = '';
+  document.getElementById('module-form-heading').textContent = '➕ AJOUTER UN MODULE';
+  selectedModuleMedia = null;
+  const mediaInput = document.getElementById('module-media-input');
+  if (mediaInput) mediaInput.value = '';
+  renderModuleMediaPreview();
+}
+
+function saveModuleForm() {
+  const titleEl = document.getElementById('module-title-input');
+  const title = titleEl.value.trim();
+  if (!title) {
+    showToast('⚠️', 'Titre requis', 'Merci de donner un titre au module.');
+    titleEl.focus();
+    return;
+  }
+  const videoUrl = document.getElementById('module-video-input').value.trim();
+  const fileRows = Array.from(document.querySelectorAll('#module-files-rows .file-row'));
+  const files = fileRows.map(row => ({
+    name: row.querySelector('[data-field="name"]').value.trim(),
+    url: row.querySelector('[data-field="url"]').value.trim()
+  })).filter(f => f.name && f.url)
+     .map((f, i) => ({ id: 'f-' + Date.now() + '-' + i, name: f.name, url: f.url }));
+
+  const editId = document.getElementById('module-edit-id').value;
+  const modules = getCourseContent();
+  const media = selectedModuleMedia;
+
+  if (editId) {
+    const idx = modules.findIndex(m => m.id === editId);
+    if (idx > -1) { modules[idx] = { ...modules[idx], title, videoUrl, files, media }; }
+  } else {
+    modules.push({ id: 'mod-' + Date.now(), title, videoUrl, files, media });
+  }
+
+  const ok = saveCourseContent(modules);
+  if (!ok) {
+    showToast('⚠️', 'Stockage plein', 'Le fichier est trop volumineux pour être enregistré. Essayez une vidéo plus courte/légère, ou utilisez un lien vidéo.');
+    return;
+  }
+  showToast('✅', editId ? 'Module modifié' : 'Module ajouté', title);
+  resetModuleForm();
+  renderModulesAdmin();
+}
+
+function editModule(id) {
+  const mod = getCourseContent().find(m => m.id === id);
+  if (!mod) return;
+  document.getElementById('module-edit-id').value = mod.id;
+  document.getElementById('module-title-input').value = mod.title || '';
+  document.getElementById('module-video-input').value = mod.videoUrl || '';
+  document.getElementById('module-files-rows').innerHTML = '';
+  (mod.files || []).forEach(f => addFileRowAdmin(f));
+  selectedModuleMedia = mod.media || null;
+  const mediaInput = document.getElementById('module-media-input');
+  if (mediaInput) mediaInput.value = '';
+  renderModuleMediaPreview();
+  document.getElementById('module-form-heading').textContent = '✏️ MODIFIER LE MODULE';
+  const card = document.getElementById('module-form-card');
+  if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function deleteModule(id) {
+  if (!confirm('Supprimer ce module et son contenu ?')) return;
+  saveCourseContent(getCourseContent().filter(m => m.id !== id));
+  renderModulesAdmin();
+}
+
+// ════════════════ GÉNÉRATION DE RÉFÉRENCE UNIQUE ════════════════
+// Format : ACM-INS-XXXXXX-YYYYMMDD (inscription) ou ACM-FOR-XXXXXX-YYYYMMDD (formation)
+// Le code 6 chiffres = 3 derniers du timestamp + 3 aléatoires → unicité garantie
+function generateRef(type) {
+  const prefix = type === 'formation' ? 'FOR' : 'INS';
+  const ts = Date.now();
+  const tsPart  = String(ts).slice(-3);
+  const randPart = String(Math.floor(Math.random() * 900) + 100);
+  const code = tsPart + randPart;
+  const d = new Date(ts);
+  const datePart =
+    d.getFullYear() +
+    String(d.getMonth() + 1).padStart(2, '0') +
+    String(d.getDate()).padStart(2, '0');
+  return 'ACM-' + prefix + '-' + code + '-' + datePart;
+}
 
 let currentUser = null;
 let currentTab = 'student';
@@ -177,12 +493,17 @@ function applyTranslations() {
   if (atEl) atEl.innerHTML = t('t-admin-title-inner') + ' <span>Admin</span>';
   const pendSub = document.getElementById('t-pending-sub');
   if (pendSub) pendSub.innerHTML = t('t-pending-sub');
-  renderObjectives();
   const srch = document.getElementById('admin-search');
-  if (srch) srch.placeholder = lang === 'fr' ? '🔍 Rechercher...' : '🔍 Search...';
+  if (srch) srch.placeholder = '🔍 Rechercher...';
+  // Uniquement si les pages concernées sont actives
+  try { renderObjectives(); } catch(e) {}
   const adminPage = document.getElementById('page-admin');
-  if (adminPage && adminPage.classList.contains('active')) renderTable();
-  updatePaymentCardStatus();
+  if (adminPage && adminPage.classList.contains('active')) {
+    try { renderTable(); } catch(e) {}
+  }
+  if (currentUser && currentUser.role !== 'admin') {
+    try { updatePaymentCardStatus(); } catch(e) {}
+  }
 }
 
 // ════════════════ NAVIGATION ════════════════
@@ -440,8 +761,8 @@ function openPaymentPage(type) {
       if (getEl('t-pay-amount-sub')) getEl('t-pay-amount-sub').textContent = t('t-pay-amount-sub');
     }
 
-    // Générer référence unique
-    const ref = 'ACM-' + (currentUser ? String(currentUser.id).slice(-5) : Math.floor(Math.random()*90000+10000)) + '-' + type.toUpperCase().slice(0,3);
+    // Générer référence unique : ACM-INS-XXXXXX-YYYYMMDD ou ACM-FOR-XXXXXX-YYYYMMDD
+    const ref = generateRef(type);
     if (getEl('ref-display-yas')) getEl('ref-display-yas').textContent = ref;
     if (getEl('ref-display-moov')) getEl('ref-display-moov').textContent = ref;
     if (getEl('pending-ref-show')) getEl('pending-ref-show').textContent = ref;
@@ -541,6 +862,7 @@ function confirmPayDone() {
       users[idx].payDate = now.toLocaleDateString(lang === 'fr' ? 'fr-FR' : 'en-GB');
       users[idx].activated = false;
       users[idx].paymentSent = true;
+      users[idx].payTimestamp = Date.now(); // ← chronomètre 24h inscription
     } else {
       users[idx].payFormation = true;
       users[idx].payFormationMethod = selectedMethod || 'yas';
@@ -548,6 +870,7 @@ function confirmPayDone() {
       users[idx].payFormationDate = now.toLocaleDateString(lang === 'fr' ? 'fr-FR' : 'en-GB');
       users[idx].formationActivated = false; // admin doit activer avant accès cours
       users[idx].payFormationSent = true;
+      users[idx].payFormationTimestamp = Date.now(); // ← chronomètre 24h formation
     }
     saveUsers(users);
     currentUser = users[idx];
@@ -601,36 +924,55 @@ function downloadReceipt() {
   const amt = document.getElementById('receipt-amount').textContent;
   const method = selectedMethod === 'moov' ? 'MOOV MONEY' : 'YAS TOGO';
   const dateStr = document.getElementById('receipt-date').textContent;
-  const typeStr = document.getElementById('receipt-type').textContent;
 
-  const content = `REÇU DE PAIEMENT – AÏCHOLA MÉDIA
-═══════════════════════════════════════
-Centre de Formation Professionnelle
-Tél : +228 71 12 65 93
-═══════════════════════════════════════
+  const sep = '=======================================';
+  const lines = [
+    'RECU DE PAIEMENT - AICHOLA MEDIA',
+    sep,
+    'Centre de Formation Professionnelle',
+    'Tel : +228 71 12 65 93',
+    sep,
+    '',
+    'DATE         : ' + dateStr,
+    'REFERENCE    : ' + ref,
+    '',
+    'ETUDIANT     : ' + u.prenom + ' ' + u.nom,
+    'EMAIL        : ' + u.email,
+    'TELEPHONE    : ' + u.tel,
+    'NIVEAU       : ' + u.niveau,
+    'ADRESSE      : ' + u.adresse,
+    '',
+    '---------------------------------------',
+    "FRAIS D'INSCRIPTION",
+    'MONTANT      : 10 000 F CFA',
+    'VIA          : ' + method,
+    'STATUT       : CONFIRME',
+  ];
 
-DATE         : ${dateStr}
-RÉFÉRENCE    : ${ref}
+  if (u.payFormation) {
+    const methodFormation = u.payFormationMethod === 'moov' ? 'MOOV MONEY' : 'YAS TOGO';
+    lines.push('');
+    lines.push('---------------------------------------');
+    lines.push('FRAIS DE FORMATION');
+    lines.push('MONTANT      : 100 000 F CFA');
+    lines.push('REFERENCE    : ' + (u.payFormationRef || 'N/A'));
+    lines.push('DATE         : ' + (u.payFormationDate || ''));
+    lines.push('VIA          : ' + methodFormation);
+    lines.push('STATUT       : CONFIRME');
+    lines.push('');
+    lines.push('---------------------------------------');
+    lines.push('TOTAL PAYE   : 110 000 F CFA');
+  }
 
-ÉTUDIANT     : ${u.prenom} ${u.nom}
-EMAIL        : ${u.email}
-TÉLÉPHONE    : ${u.tel}
-NIVEAU       : ${u.niveau}
-ADRESSE      : ${u.adresse}
+  lines.push('---------------------------------------');
+  lines.push('');
+  lines.push('Merci pour votre confiance.');
+  lines.push('Conservez ce document comme preuve de paiement.');
+  lines.push('');
+  lines.push('AICHOLA MEDIA - +228 71 12 65 93');
+  lines.push(sep);
 
-───────────────────────────────────────
-TYPE         : ${typeStr}
-MONTANT      : ${amt}
-VIA          : ${method}
-STATUT       : ✓ CONFIRMÉ
-───────────────────────────────────────
-
-Merci pour votre confiance.
-Conservez ce document comme preuve de paiement.
-
-AÏCHOLA MÉDIA – +228 71 12 65 93
-═══════════════════════════════════════`;
-
+  const content = lines.join('\n');
   const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -638,7 +980,7 @@ AÏCHOLA MÉDIA – +228 71 12 65 93
   a.download = 'Recu-AicholaMedia-' + ref + '.txt';
   a.click();
   URL.revokeObjectURL(url);
-  showToast('📥', lang === 'fr' ? 'Reçu téléchargé' : 'Receipt downloaded', lang === 'fr' ? 'Fichier enregistré sur votre appareil.' : 'File saved to your device.');
+  showToast('📥', 'Recu telecharge', 'Fichier enregistre sur votre appareil.');
 }
 
 function goToPayFormation() {
@@ -682,12 +1024,13 @@ function showOnlinePage() {
       </li>`
     ).join('');
   }
+  renderOnlineModules();
   showPage('online');
 }
 
 // ════ PAGE COURS PRÉSENTIEL ════
 // ⚙️ CONFIGUREZ ICI LA DATE ET LE LIEU DE LA FORMATION
-const FORMATION_DATE = new Date('2025-08-04T08:00:00'); // ← Changez cette date
+const FORMATION_DATE = new Date('2026-09-01T08:00:00'); // ← Changez cette date
 const FORMATION_LIEU = 'Lomé, Togo – Quartier Adidogomé';     // ← Changez le lieu
 const FORMATION_SALLE = 'Salle de conférence AÏCHOLA MÉDIA';  // ← Changez la salle
 
@@ -738,15 +1081,22 @@ function afterFormationPayment() {
   }, 400);
 }
 
-// ════ TÉLÉCHARGER REÇU MODERNE HTML ════
+// ════ TÉLÉCHARGER REÇU HTML MODERNE ════
 function downloadReceiptFromDash() {
   const u = currentUser;
   if (!u) return;
   const ref    = u.payRef || 'N/A';
   const method = u.payMethod === 'moov' ? 'MOOV MONEY' : 'YAS TOGO';
   const methodColor = u.payMethod === 'moov' ? '#ffaa33' : '#4da6ff';
-  const dateStr = u.payDate || new Date().toLocaleDateString('fr-FR');
+  const dateStr  = u.payDate || new Date().toLocaleDateString('fr-FR');
   const fullName = u.prenom + ' ' + u.nom;
+
+  // Formation payment info
+  const hasFormation = !!u.payFormation;
+  const refFormation = u.payFormationRef || 'N/A';
+  const methodFormation = u.payFormationMethod === 'moov' ? 'MOOV MONEY' : 'YAS TOGO';
+  const methodFormationColor = u.payFormationMethod === 'moov' ? '#ffaa33' : '#4da6ff';
+  const dateFormation = u.payFormationDate || '';
 
   const html = `<!DOCTYPE html>
 <html lang="fr">
@@ -760,52 +1110,46 @@ function downloadReceiptFromDash() {
   body { background:#0a0a0f; font-family:'Montserrat',sans-serif; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:30px 20px; }
   .receipt { width:100%; max-width:520px; background:#0d0d1a; border-radius:24px; overflow:hidden; box-shadow:0 40px 100px rgba(0,0,0,0.7); position:relative; }
   .receipt::before { content:''; position:absolute; top:0; left:0; right:0; height:4px; background:linear-gradient(90deg,#b8860b,#f5e17a,#d4af37,#b8860b); }
-  /* EN-TÊTE */
   .header { background:linear-gradient(135deg,#0d0d1a 0%,#111128 100%); padding:40px 36px 30px; text-align:center; border-bottom:1px solid rgba(212,175,55,0.15); }
   .logo-circle { width:70px; height:70px; border-radius:50%; background:linear-gradient(135deg,#b8860b,#f5e17a); display:flex; align-items:center; justify-content:center; font-size:28px; margin:0 auto 16px; box-shadow:0 8px 30px rgba(212,175,55,0.3); }
   .brand { font-family:'Playfair Display',serif; font-size:26px; font-weight:900; color:#d4af37; letter-spacing:1px; }
   .brand-sub { font-size:10px; color:rgba(255,255,255,0.4); letter-spacing:3px; text-transform:uppercase; margin-top:5px; }
-  /* BADGE CONFIRMÉ */
   .confirmed-badge { display:inline-flex; align-items:center; gap:8px; margin-top:20px; padding:8px 20px; background:rgba(46,204,113,0.12); border:1px solid rgba(46,204,113,0.35); border-radius:20px; }
   .confirmed-dot { width:8px; height:8px; border-radius:50%; background:#2ecc71; box-shadow:0 0 8px #2ecc71; animation:pulse 2s infinite; }
   .confirmed-txt { font-size:11px; font-weight:700; color:#2ecc71; letter-spacing:2px; text-transform:uppercase; }
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.5} }
-  /* CORPS */
   .body { padding:32px 36px; }
-  /* Titre reçu */
   .receipt-title { text-align:center; margin-bottom:28px; }
   .receipt-title h2 { font-family:'Playfair Display',serif; font-size:22px; color:white; font-weight:700; }
   .receipt-title p { font-size:11px; color:rgba(255,255,255,0.35); margin-top:5px; letter-spacing:1px; }
-  /* Ref & date */
   .meta-row { display:flex; justify-content:space-between; align-items:center; background:rgba(212,175,55,0.06); border:1px solid rgba(212,175,55,0.12); border-radius:12px; padding:14px 18px; margin-bottom:24px; }
   .meta-item label { font-size:9px; letter-spacing:2px; text-transform:uppercase; color:rgba(212,175,55,0.5); display:block; margin-bottom:5px; }
   .meta-item span { font-size:14px; font-weight:800; color:#d4af37; letter-spacing:1px; }
   .meta-item.right { text-align:right; }
   .meta-item.right span { font-size:12px; color:rgba(255,255,255,0.6); font-weight:600; }
-  /* Section titre */
   .section-title { font-size:9px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:rgba(212,175,55,0.5); margin-bottom:12px; padding-left:4px; }
-  /* Infos étudiant */
   .student-card { background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.07); border-radius:14px; padding:20px; margin-bottom:20px; }
   .student-name { font-family:'Playfair Display',serif; font-size:20px; font-weight:700; color:white; margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid rgba(255,255,255,0.07); }
   .info-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
   .info-item label { font-size:9px; letter-spacing:2px; text-transform:uppercase; color:rgba(255,255,255,0.3); display:block; margin-bottom:4px; }
   .info-item span { font-size:12px; color:rgba(255,255,255,0.75); font-weight:600; }
-  /* Montant */
   .amount-card { background:linear-gradient(135deg,rgba(212,175,55,0.08),rgba(212,175,55,0.15)); border:1px solid rgba(212,175,55,0.25); border-radius:14px; padding:20px 24px; margin-bottom:20px; display:flex; align-items:center; justify-content:space-between; }
   .amount-left label { font-size:9px; letter-spacing:2px; text-transform:uppercase; color:rgba(212,175,55,0.6); display:block; margin-bottom:6px; }
   .amount-left .type { font-size:12px; color:rgba(255,255,255,0.55); margin-top:5px; }
+  .amount-left .ref-small { font-size:9px; color:rgba(255,255,255,0.3); margin-top:4px; letter-spacing:0.5px; }
   .amount-val { font-family:'Montserrat',sans-serif; font-size:36px; font-weight:800; color:#d4af37; letter-spacing:-1px; }
   .amount-unit { font-size:14px; font-weight:600; color:rgba(212,175,55,0.6); margin-left:4px; }
-  /* Méthode */
-  .method-row { display:flex; align-items:center; gap:14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.07); border-radius:12px; padding:14px 18px; margin-bottom:24px; }
+  .total-card { background:linear-gradient(135deg,rgba(212,175,55,0.12),rgba(212,175,55,0.22)); border:2px solid rgba(212,175,55,0.4); border-radius:14px; padding:16px 24px; margin-bottom:20px; display:flex; align-items:center; justify-content:space-between; }
+  .total-lbl { font-size:11px; font-weight:800; letter-spacing:3px; text-transform:uppercase; color:rgba(212,175,55,0.8); }
+  .total-val { font-family:'Montserrat',sans-serif; font-size:28px; font-weight:800; color:#d4af37; }
+  .total-unit { font-size:13px; font-weight:600; color:rgba(212,175,55,0.6); margin-left:4px; }
+  .method-row { display:flex; align-items:center; gap:14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.07); border-radius:12px; padding:14px 18px; margin-bottom:20px; }
   .method-icon { width:40px; height:40px; border-radius:10px; background:rgba(255,255,255,0.05); display:flex; align-items:center; justify-content:center; font-size:20px; }
   .method-label { font-size:9px; letter-spacing:2px; text-transform:uppercase; color:rgba(255,255,255,0.3); margin-bottom:4px; }
   .method-name { font-size:13px; font-weight:800; color:${methodColor}; letter-spacing:1px; }
-  /* Statut */
   .status-row { display:flex; align-items:center; justify-content:space-between; background:rgba(46,204,113,0.06); border:1px solid rgba(46,204,113,0.2); border-radius:12px; padding:14px 18px; margin-bottom:28px; }
   .status-lbl { font-size:11px; color:rgba(255,255,255,0.4); }
   .status-val { display:flex; align-items:center; gap:8px; font-size:12px; font-weight:800; color:#2ecc71; letter-spacing:1px; }
-  /* Pied de page */
   .footer { border-top:1px solid rgba(212,175,55,0.1); padding:20px 36px; background:rgba(0,0,0,0.2); text-align:center; }
   .footer p { font-size:11px; color:rgba(255,255,255,0.3); line-height:1.7; }
   .footer strong { color:rgba(212,175,55,0.6); }
@@ -815,7 +1159,6 @@ function downloadReceiptFromDash() {
 </head>
 <body>
 <div class="receipt">
-  <!-- EN-TÊTE -->
   <div class="header">
     <div class="logo-circle">🎓</div>
     <div class="brand">AÏCHOLA MÉDIA</div>
@@ -825,15 +1168,11 @@ function downloadReceiptFromDash() {
       <span class="confirmed-txt">Paiement Confirmé</span>
     </div>
   </div>
-
-  <!-- CORPS -->
   <div class="body">
     <div class="receipt-title">
       <h2>Reçu de Paiement Officiel</h2>
       <p>Conservez ce document comme preuve de paiement</p>
     </div>
-
-    <!-- Référence & Date -->
     <div class="meta-row">
       <div class="meta-item">
         <label>Référence</label>
@@ -844,61 +1183,66 @@ function downloadReceiptFromDash() {
         <span>${dateStr}</span>
       </div>
     </div>
-
-    <!-- Infos étudiant -->
     <div class="section-title">Informations de l'étudiant</div>
     <div class="student-card">
       <div class="student-name">👤 ${fullName}</div>
       <div class="info-grid">
-        <div class="info-item">
-          <label>Email</label>
-          <span>${u.email}</span>
-        </div>
-        <div class="info-item">
-          <label>Téléphone</label>
-          <span>${u.tel}</span>
-        </div>
-        <div class="info-item">
-          <label>Niveau</label>
-          <span>${u.niveau}</span>
-        </div>
-        <div class="info-item">
-          <label>Adresse</label>
-          <span>${u.adresse}</span>
-        </div>
+        <div class="info-item"><label>Email</label><span>${u.email}</span></div>
+        <div class="info-item"><label>Téléphone</label><span>${u.tel}</span></div>
+        <div class="info-item"><label>Niveau</label><span>${u.niveau}</span></div>
+        <div class="info-item"><label>Adresse</label><span>${u.adresse}</span></div>
       </div>
     </div>
-
-    <!-- Montant -->
     <div class="section-title">Détail du paiement</div>
     <div class="amount-card">
       <div class="amount-left">
         <label>Montant payé</label>
         <div class="type">Frais d'inscription</div>
+        <div class="ref-small">Réf : ${ref} · ${dateStr}</div>
       </div>
       <div>
         <span class="amount-val">10 000</span>
         <span class="amount-unit">F CFA</span>
       </div>
     </div>
-
-    <!-- Méthode -->
+    ${hasFormation ? `
+    <div class="amount-card" style="background:linear-gradient(135deg,rgba(77,166,255,0.08),rgba(77,166,255,0.15));border-color:rgba(77,166,255,0.25);">
+      <div class="amount-left">
+        <label style="color:rgba(77,166,255,0.7);">Montant payé</label>
+        <div class="type">Frais de formation</div>
+        <div class="ref-small">Réf : ${refFormation} · ${dateFormation}</div>
+      </div>
+      <div>
+        <span class="amount-val" style="color:#4da6ff;">100 000</span>
+        <span class="amount-unit" style="color:rgba(77,166,255,0.6);">F CFA</span>
+      </div>
+    </div>
+    <div class="total-card">
+      <span class="total-lbl">TOTAL PAYÉ</span>
+      <span class="total-val">110 000 <span class="total-unit">F CFA</span></span>
+    </div>
+    ` : ''}
     <div class="method-row">
       <div class="method-icon">${u.payMethod === 'moov' ? '💳' : '📱'}</div>
       <div>
-        <div class="method-label">Mode de paiement</div>
+        <div class="method-label">Mode de paiement · Inscription</div>
         <div class="method-name">${method}</div>
       </div>
     </div>
-
-    <!-- Statut -->
+    ${hasFormation ? `
+    <div class="method-row" style="border-color:rgba(77,166,255,0.15);">
+      <div class="method-icon">${u.payFormationMethod === 'moov' ? '💳' : '📱'}</div>
+      <div>
+        <div class="method-label">Mode de paiement · Formation</div>
+        <div class="method-name" style="color:${methodFormationColor};">${methodFormation}</div>
+      </div>
+    </div>
+    ` : ''}
     <div class="status-row">
       <span class="status-lbl">Statut du paiement</span>
       <span class="status-val">✓ VALIDÉ PAR L'ADMINISTRATEUR</span>
     </div>
   </div>
-
-  <!-- PIED DE PAGE -->
   <div class="footer">
     <p>Merci pour votre confiance, <strong>${u.prenom}</strong> !<br>
     Pour toute question : <strong>+228 71 12 65 93</strong> (WhatsApp / Appel)<br>
@@ -913,7 +1257,7 @@ function downloadReceiptFromDash() {
   const url  = URL.createObjectURL(blob);
   const a    = document.createElement('a');
   a.href     = url;
-  a.download = 'Recu-' + fullName.replace(' ','-') + '-AicholaMedia.html';
+  a.download = 'Recu-' + fullName.replace(' ', '-') + '-AicholaMedia.html';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -927,7 +1271,10 @@ let waitingTimer = null;
 function showWaitingPage(user) {
   document.getElementById('waiting-name').textContent = user.prenom + ' ' + user.nom;
   document.getElementById('waiting-email').textContent = user.email;
-  const ref = user.payRef || '—';
+  // Afficher la référence du bon paiement (inscription ou formation)
+  const ref = (payContext.type === 'formation')
+    ? (user.payFormationRef || user.payRef || '—')
+    : (user.payRef || '—');
   document.getElementById('waiting-ref').textContent = ref;
   updateWhatsAppLinks(user, ref);
   showPage('waiting');
@@ -937,15 +1284,19 @@ function showWaitingPage(user) {
 function startWaitingCountdown(user) {
   if (waitingTimer) clearInterval(waitingTimer);
 
-  // Calculer le temps restant depuis payDate (ou maintenant si absent)
+  const isFormation = payContext.type === 'formation';
+  const tsKey = isFormation ? 'payFormationTimestamp' : 'payTimestamp';
+
+  // Récupérer le timestamp depuis la base (données fraîches)
   const users = getUsers();
   const fresh = users.find(u => u.id === user.id);
-  const payTimestamp = (fresh && fresh.payTimestamp) ? fresh.payTimestamp : Date.now();
+  let payTimestamp = (fresh && fresh[tsKey]) ? fresh[tsKey] : Date.now();
 
-  // Sauvegarder le timestamp si pas encore fait
-  if (fresh && !fresh.payTimestamp) {
+  // Sauvegarder le timestamp s'il n'existe pas encore
+  if (fresh && !fresh[tsKey]) {
     const idx = users.findIndex(u => u.id === user.id);
-    users[idx].payTimestamp = Date.now();
+    users[idx][tsKey] = Date.now();
+    payTimestamp = users[idx][tsKey];
     saveUsers(users);
   }
 
@@ -980,10 +1331,16 @@ function checkActivationStatus() {
   if (!fresh) return;
   currentUser = fresh;
 
-  // Vérifier formation activée
-  if (fresh.payFormation && fresh.formationActivated) {
-    showToast('🎓', 'Accès formation accordé !', 'Vous pouvez maintenant accéder à votre formation.');
-    setTimeout(() => afterFormationPayment(), 600);
+  // Si la formation a été payée, l'attente concerne l'activation de la FORMATION
+  // (l'inscription est forcément déjà activée à ce stade, donc on ne doit pas
+  // retomber sur le message d'inscription)
+  if (fresh.payFormation) {
+    if (fresh.formationActivated) {
+      showToast('🎓', 'Accès formation accordé !', 'Vous pouvez maintenant accéder à votre formation.');
+      setTimeout(() => loadStudentDash(fresh), 600);
+    } else {
+      showToast('⏳', 'Pas encore activé', 'Votre accès à la formation est en attente de validation.');
+    }
     return;
   }
   // Vérifier inscription activée
@@ -1086,14 +1443,14 @@ function loadStudentDash(user) {
 }
 
 function updatePaymentCardStatus() {
-  if (!currentUser) return;
-  const inscCard = document.getElementById('card-inscription-status');
-  const formCard = document.getElementById('card-formation-status');
-  const inscTxt  = document.getElementById('inscription-status-txt');
-  const formTxt  = document.getElementById('formation-status-txt');
-  const btnForm  = document.getElementById('btn-pay-formation-dash');
-  const btnReceipt = document.getElementById('btn-download-receipt-dash');
+  if (!currentUser || currentUser.role === 'admin') return;
+  const inscCard   = document.getElementById('card-inscription-status');
   if (!inscCard) return;
+  const formCard   = document.getElementById('card-formation-status');
+  const inscTxt    = document.getElementById('inscription-status-txt');
+  const formTxt    = document.getElementById('formation-status-txt');
+  const btnForm    = document.getElementById('btn-pay-formation-dash');
+  const btnReceipt = document.getElementById('btn-download-receipt-dash');
 
   if (currentUser.activated) {
     inscCard.className = 'price-item paid';
@@ -1110,12 +1467,16 @@ function updatePaymentCardStatus() {
     if (btnReceipt) btnReceipt.classList.add('hidden');
   }
 
-  if (currentUser.payFormation) {
+  if (currentUser.formationActivated) {
     formCard.className = 'price-item paid';
-    formTxt.textContent = '✓ Payé';
+    formTxt.textContent = '✓ Activé';
     if (btnForm) btnForm.classList.add('hidden');
-    // Ajouter bouton accès cours si formation payée
     addCourseAccessButton();
+  } else if (currentUser.payFormation) {
+    formCard.className = 'price-item unpaid';
+    formTxt.textContent = '⏳ En attente d\'activation';
+    if (btnForm) btnForm.classList.add('hidden');
+    removeCourseAccessButton();
   } else {
     formCard.className = 'price-item unpaid';
     formTxt.textContent = t('pay-formation-pending');
@@ -1124,6 +1485,7 @@ function updatePaymentCardStatus() {
     } else {
       if (btnForm) btnForm.classList.add('hidden');
     }
+    removeCourseAccessButton();
   }
 }
 
@@ -1137,12 +1499,24 @@ function addCourseAccessButton() {
   btn.style.cssText = 'width:100%;padding:13px;border:none;border-radius:12px;background:linear-gradient(135deg,rgba(77,166,255,0.15),rgba(77,166,255,0.3));color:#4da6ff;font-family:Montserrat,sans-serif;font-size:12px;font-weight:800;letter-spacing:1.5px;text-transform:uppercase;cursor:pointer;border:1px solid rgba(77,166,255,0.3);margin-top:12px;transition:all 0.3s;';
   btn.textContent = '🎓 ACCÉDER À MA FORMATION';
   btn.onclick = () => {
-    const type = currentUser.courseType;
+    // Sécurité : on revérifie depuis le stockage que l'accès est toujours activé
+    const fresh = getUsers().find(u => u.id === currentUser.id);
+    if (!fresh || !fresh.formationActivated) {
+      showToast('🔒', 'Accès non disponible', 'Votre accès à la formation n\'est pas (ou plus) activé.');
+      updatePaymentCardStatus();
+      return;
+    }
+    const type = fresh.courseType;
     if (type === 'online') showOnlinePage();
     else if (type === 'presentiel') showPresentielPage();
     else showPage('course-choice');
   };
   btnForm.parentNode.insertBefore(btn, btnForm.nextSibling);
+}
+
+function removeCourseAccessButton() {
+  const existing = document.getElementById('btn-course-access');
+  if (existing) existing.remove();
 }
 
 function renderObjectives() {
@@ -1157,6 +1531,7 @@ function renderObjectives() {
 function loadAdminDash() {
   updateStats();
   renderTable();
+  renderModulesAdmin();
   applyTranslations();
   showPage('admin');
 }
@@ -1307,21 +1682,40 @@ function showToast(icon, title, msg) {
 function showError(el, msg) { el.textContent = msg; el.classList.add('show'); }
 
 // ════════════════ INIT ════════════════
+// ════════════════ INIT ════════════════
 window.addEventListener('load', () => {
-  setTimeout(() => {
-    document.getElementById('loading').classList.add('hide');
-    setTimeout(() => document.getElementById('loading').remove(), 500);
-  }, 1200);
-
-  // Afficher l'onglet admin SEULEMENT si l'URL contient ?admin
-  const isAdminMode = window.location.search.includes('admin') || window.location.hash.includes('admin');
-  const adminTab = document.getElementById('tab-admin');
-  if (adminTab && isAdminMode) {
-    adminTab.style.display = 'block';
+  // Cache le loading dès que Firestore a répondu (ou après 5s max en filet de sécurité,
+  // par ex. si la connexion internet est lente/coupée)
+  function hideLoading() {
+    const el = document.getElementById('loading');
+    if (!el) return;
+    el.classList.add('hide');
+    setTimeout(() => { try { el.parentNode.removeChild(el); } catch(e){} }, 600);
   }
+  (function waitForData() {
+    if (firestoreReady) { setTimeout(hideLoading, 400); return; }
+    setTimeout(waitForData, 150);
+  })();
+  setTimeout(hideLoading, 5000); // filet de sécurité si pas de connexion internet
 
-  showPage('login');
-  applyTranslations();
+  // Onglet admin visible seulement si URL contient ?admin
+  try {
+    const adminTab = document.getElementById('tab-admin');
+    if (adminTab) {
+      const showAdmin = window.location.search.includes('admin') || window.location.hash.includes('admin');
+      adminTab.style.display = showAdmin ? 'block' : 'none';
+    }
+  } catch(e) {}
+
+  // Afficher la page login
+  try { showPage('login'); } catch(e) { console.error(e); }
+  try { applyTranslations(); } catch(e) { console.error(e); }
+
+  // Initialiser le lien du groupe WhatsApp formation en ligne
+  try {
+    const groupLink = document.getElementById('whatsapp-group-link');
+    if (groupLink) groupLink.href = WHATSAPP_GROUP_LINK;
+  } catch(e) {}
 });
 
 document.addEventListener('keydown', e => {
